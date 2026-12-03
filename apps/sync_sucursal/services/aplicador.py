@@ -154,6 +154,43 @@ def _asignacion(datos, sucursal_id):
     return obj
 
 
+def _desactivar_asignacion(datos, sucursal_id, entidad_uuid, version_evento):
+    """Aplica una baja sin exigir que exista previamente la asignación.
+
+    Entre el cursor del bootstrap y la lectura de su snapshot, central puede
+    desactivar una asignación. Esa asignación ya no figurará en el snapshot,
+    pero su evento de baja llegará después. Su ausencia local es legítima:
+    no hay permisos que revocar ni relaciones que inventar.
+    """
+    if _uuid(datos['sucursal_uuid']) != sucursal_id:
+        raise ErrorSincronizacion('Baja dirigida a otra sucursal.')
+    aid = _uuid(datos['uuid'])
+    if aid != _uuid(entidad_uuid):
+        raise ErrorSincronizacion('El UUID del evento no coincide con la baja.')
+    if datos.get('activa') is not False:
+        raise ErrorSincronizacion('Una baja debe indicar activa=false.')
+    # Validar el contrato completo incluso cuando el registro no exista.
+    empleado_id = _uuid(datos['empleado_uuid'])
+    rol_id = _uuid(datos['rol_uuid'])
+    version = int(datos['version'])
+    if version < 1 or version != int(version_evento):
+        raise ErrorSincronizacion('Versión de baja inválida o inconsistente.')
+    # select_for_update se ejecuta dentro de aplicar_lote(transaction.atomic).
+    obj = AsignacionSucursal.objects.select_for_update().filter(pk=aid).first()
+    if obj is None:
+        return None
+    if (obj.sucursal_id != sucursal_id
+            or obj.empleado_id != empleado_id
+            or obj.rol_id != rol_id):
+        raise ErrorSincronizacion('La baja no coincide con la asignación local.')
+    if obj.version > version:
+        return obj  # Una reactivación posterior nunca puede quedar revocada.
+    obj.activa = False
+    obj.version = version
+    obj.save(update_fields=['activa', 'version', 'actualizado_en'])
+    return obj
+
+
 def actualizar_grupos_locales(sucursal_uuid):
     """Usa Group nativo de Django, limitado a los roles de esta sucursal."""
     Empleado = get_user_model()
@@ -186,13 +223,16 @@ def aplicar_evento(evento, sucursal_uuid):
     datos = evento['payload']
     if entidad == 'asignacion':
         if 'empleado' in datos:
+            if evento.get('operation') == 'deactivated':
+                raise ErrorSincronizacion('Baja con payload de alta incompatible.')
             _sucursal(datos['sucursal'], sucursal_uuid)
             _empleado(datos['empleado'])
             _rol(datos['rol'])
             _asignacion(datos['asignacion'], sucursal_uuid)
         else:
-            # Evento de baja de asignación: debe existir previamente.
-            _asignacion(datos, sucursal_uuid)
+            if evento.get('operation') != 'deactivated':
+                raise ErrorSincronizacion('Asignación sin dependencias no es una baja.')
+            _desactivar_asignacion(datos, sucursal_uuid, evento['entity_uuid'], evento['version'])
     elif entidad == 'empleado':
         # Altas sin asignación no se dirigen a sucursales.
         _empleado(datos)
