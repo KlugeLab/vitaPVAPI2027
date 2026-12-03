@@ -4,7 +4,9 @@ from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.hashers import make_password
 from django.test import TestCase, override_settings
 from apps.identidad.models import AsignacionSucursal, Rol
-from apps.sync_sucursal.services.aplicador import aplicar_bootstrap, aplicar_lote, aplicar_credenciales
+from apps.sync_sucursal.services.aplicador import (
+    ErrorSincronizacion, aplicar_bootstrap, aplicar_lote, aplicar_credenciales
+)
 from apps.sync_sucursal.models import EstadoSincronizacion
 
 
@@ -92,3 +94,88 @@ class AplicadorSucursalTest(TestCase):
             'password_hash':make_password('ClavePrueba!2026')}]})
         AsignacionSucursal.objects.filter(pk=self.asignacion).update(activa=False)
         self.assertIsNone(authenticate(username='caja01', password='ClavePrueba!2026'))
+
+    def _baja(self, *, version=2, sucursal_uuid=None, entidad_uuid=None):
+        """El mismo payload compacto que emite SCentralAPI al desactivar."""
+        return {
+            'event_id': str(uuid.uuid4()), 'sequence': 11,
+            'entity': 'asignacion', 'operation': 'deactivated',
+            'entity_uuid': str(entidad_uuid or self.asignacion),
+            'version': version, 'schema_version': 1,
+            'payload': {
+                'uuid': str(self.asignacion), 'empleado_uuid': str(self.empleado),
+                'rol_uuid': str(self.rol),
+                'sucursal_uuid': str(sucursal_uuid or self.sucursal),
+                'activa': False, 'version': version,
+                'vigente_desde': None, 'vigente_hasta': None,
+            },
+        }
+
+    def test_baja_ausente_despues_de_bootstrap_no_bloquea_cursor(self):
+        """Una baja entre watermark y snapshot no debe exigir datos ausentes."""
+        snapshot = dict(self.snapshot, asignaciones=[])
+        aplicar_bootstrap(snapshot, self.sucursal)
+        evento = self._baja()
+        aplicados = aplicar_lote({
+            'schema_version': 1, 'events': [evento],
+            'next_cursor': '11', 'has_more': False,
+        }, self.sucursal)
+        self.assertEqual(aplicados, 1)
+        self.assertFalse(AsignacionSucursal.objects.exists())
+        self.assertFalse(get_user_model().objects.filter(pk=self.empleado).exists())
+        self.assertEqual(EstadoSincronizacion.objects.get(flujo='identidad').ultimo_cursor, '11')
+
+    def test_baja_presente_revoca_permiso_y_mantiene_version(self):
+        aplicar_bootstrap(self.snapshot, self.sucursal)
+        evento = self._baja()
+        aplicar_lote({'schema_version': 1, 'events': [evento],
+                     'next_cursor': '11', 'has_more': False}, self.sucursal)
+        a = AsignacionSucursal.objects.get(pk=self.asignacion)
+        self.assertFalse(a.activa)
+        self.assertEqual(a.version, 2)
+        self.assertFalse(get_user_model().objects.get(pk=self.empleado).has_perm('identidad.view_empleado'))
+
+    def test_baja_antigua_no_revoca_reactivacion_posterior(self):
+        aplicar_bootstrap(self.snapshot, self.sucursal)
+        AsignacionSucursal.objects.filter(pk=self.asignacion).update(version=4, activa=True)
+        evento = self._baja(version=2)
+        aplicar_lote({'schema_version': 1, 'events': [evento],
+                     'next_cursor': '11', 'has_more': False}, self.sucursal)
+        a = AsignacionSucursal.objects.get(pk=self.asignacion)
+        self.assertTrue(a.activa)
+        self.assertEqual(a.version, 4)
+
+    def test_baja_de_otra_sucursal_es_rechazada_sin_avanzar_cursor(self):
+        aplicar_bootstrap(self.snapshot, self.sucursal)
+        evento = self._baja(sucursal_uuid=uuid.uuid4())
+        with self.assertRaises(ErrorSincronizacion):
+            aplicar_lote({'schema_version': 1, 'events': [evento],
+                         'next_cursor': '11', 'has_more': False}, self.sucursal)
+        self.assertEqual(EstadoSincronizacion.objects.get(flujo='identidad').ultimo_cursor, '10')
+        self.assertTrue(AsignacionSucursal.objects.get(pk=self.asignacion).activa)
+
+    def test_uuid_inconsistente_es_rechazado(self):
+        aplicar_bootstrap(self.snapshot, self.sucursal)
+        evento = self._baja(entidad_uuid=uuid.uuid4())
+        with self.assertRaises(ErrorSincronizacion):
+            aplicar_lote({'schema_version': 1, 'events': [evento],
+                         'next_cursor': '11', 'has_more': False}, self.sucursal)
+        self.assertEqual(EstadoSincronizacion.objects.get(flujo='identidad').ultimo_cursor, '10')
+
+    def test_payload_compacto_no_puede_dar_alta(self):
+        aplicar_bootstrap(self.snapshot, self.sucursal)
+        evento = self._baja()
+        evento['operation'] = 'reactivated'
+        with self.assertRaises(ErrorSincronizacion):
+            aplicar_lote({'schema_version': 1, 'events': [evento],
+                         'next_cursor': '11', 'has_more': False}, self.sucursal)
+        self.assertEqual(EstadoSincronizacion.objects.get(flujo='identidad').ultimo_cursor, '10')
+
+    def test_version_del_evento_y_payload_deben_coincidir(self):
+        aplicar_bootstrap(self.snapshot, self.sucursal)
+        evento = self._baja(version=2)
+        evento['version'] = 99
+        with self.assertRaises(ErrorSincronizacion):
+            aplicar_lote({'schema_version': 1, 'events': [evento],
+                         'next_cursor': '11', 'has_more': False}, self.sucursal)
+        self.assertEqual(EstadoSincronizacion.objects.get(flujo='identidad').ultimo_cursor, '10')
